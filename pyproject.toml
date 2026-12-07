@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "segue-video"
+version = "0.1.0"
+description = "Turn a talk or interview clip into a branded social video with subtitles, auto-zooms and an end card. One command, runs on your laptop."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+keywords = ["video", "subtitles", "captions", "social-media", "marketing", "ffmpeg", "reels", "linkedin", "claude-code"]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "License :: OSI Approved :: MIT License",
+  "Topic :: Multimedia :: Video",
+  "Environment :: Console",
+]
+dependencies = [
+  "numpy",
+  "opencv-python-headless>=4.8",
+  "pillow",
+  "sherpa-onnx",
+]
+
+[project.optional-dependencies]
+whisper = ["faster-whisper"]
+
+[project.scripts]
+segue = "segue.cli:main"
+
+[tool.setuptools]
+packages = ["segue"]
+
+[tool.setuptools.package-data]
+segue = ["fonts/*"]

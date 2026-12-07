@@ -1,0 +1,176 @@
+"""segue: turn a talk clip into a branded social video.
+
+  segue                       guided mode: asks for everything it needs
+  segue talk.mov              make a video (asks only for what's missing)
+  segue init                  set up or change your brand theme
+  segue transcribe talk.mov   just the transcript, to check names and spellings first
+"""
+import argparse
+import json
+import os
+import re
+import shutil
+import sys
+
+from . import __version__
+from . import render as R
+from . import theme as T
+from . import transcribe as TR
+from .framing import find_faces, probe
+
+THEME_FILE = "segue-theme.json"
+
+
+def need_ffmpeg():
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        sys.exit("segue needs ffmpeg. On a Mac: brew install ffmpeg   Windows: winget install ffmpeg")
+
+
+def slugify(s):
+    return re.sub(r"[^a-z0-9]+", "-", s.lower()).strip("-") or "video"
+
+
+def words_path(video, out):
+    return os.path.join(out, slugify(os.path.splitext(os.path.basename(video))[0]) + ".words.json")
+
+
+def get_words(args, video, out):
+    path = args.words or words_path(video, out)
+    if os.path.exists(path) and not getattr(args, "retranscribe", False):
+        print(f"Using transcript {path}")
+        words = json.load(open(path))
+    else:
+        print("Transcribing...")
+        words = TR.transcribe(video, args.backend, lang=args.lang)
+        os.makedirs(out, exist_ok=True)
+        TR.save(words, path)
+        print(f"  saved {path} (fix any word there and run again)")
+    fixes = dict(f.split("=", 1) for f in (args.fix or []) if "=" in f)
+    return TR.apply_fixes(words, fixes)
+
+
+def cmd_transcribe(args):
+    need_ffmpeg()
+    out = args.out or os.path.dirname(os.path.abspath(args.video))
+    args.retranscribe = True
+    words = get_words(args, args.video, out)
+    print("\n" + " ".join(w["w"] for w in words))
+
+
+def cmd_init(args):
+    path = args.theme or THEME_FILE
+    if not sys.stdin.isatty():
+        sys.exit("init is interactive: run it in a terminal, or copy examples/theme.example.json")
+    T.interview(T.load(path), path)
+
+
+def cmd_make(args):
+    need_ffmpeg()
+    interactive = sys.stdin.isatty() and not args.yes
+    if not args.video:
+        if not interactive:
+            sys.exit("Which video? segue path/to/talk.mov")
+        print("\nsegue: let's make a video.\n")
+        args.video = T.ask("Path to your video (you can drag the file into this window)",
+                           check=T._file)
+    video = os.path.abspath(os.path.expanduser(args.video))
+    if not os.path.exists(video):
+        sys.exit(f"Can't find {video}")
+    theme_path = args.theme or THEME_FILE
+    theme = T.load(theme_path)
+    if not os.path.exists(theme_path) and interactive:
+        theme = T.interview(theme, theme_path)
+    if args.style:
+        theme["captions"]["style"] = args.style
+    if args.zoom:
+        theme["zoom"]["mode"] = args.zoom
+
+    if interactive:
+        print("\nAbout this video (Enter to skip any):")
+        if args.title is None:
+            args.title = T.ask("Title shown at the start, e.g. 'Three lessons from rolling out AI'", optional=True)
+        if args.name is None:
+            args.name = T.ask("Speaker's name", optional=True)
+        if args.name and args.role is None:
+            args.role = T.ask("Speaker's role and company", optional=True)
+
+    out = args.out or os.path.join(os.path.dirname(video), "segue-out")
+    os.makedirs(out, exist_ok=True)
+    words = get_words(args, video, out)
+    _, _, length = probe(video)
+    start = args.start if args.start is not None else max(0.0, (words[0]["s"] - 0.35) if words else 0)
+    end = args.end if args.end is not None else min(length, (words[-1]["e"] + 0.9) if words else length)
+    focus = tuple(float(v) for v in args.focus.split(",")) if args.focus else None
+    print("Finding the speaker...")
+    faces = [] if focus else find_faces(video, start, end - start)
+    faces = [(t, cx, cy, s) for t, cx, cy, s in faces]
+    if not faces and not focus:
+        print("  no face found, framing the centre (use --focus 0.6,0.4 to choose a spot)")
+    base = slugify(args.slug or os.path.splitext(os.path.basename(video))[0])
+    made = []
+    for fmt in args.formats.split(","):
+        fmt = fmt.strip().replace(":", "x")
+        if fmt not in R.FORMATS:
+            sys.exit(f"Unknown format {fmt}. Choose from {', '.join(R.FORMATS)}")
+        path = os.path.join(out, f"{base}-{fmt}.mp4")
+        R.render(video, path, theme, words, fmt, start, end, args.title, args.name, args.role,
+                 faces=faces, focus=focus)
+        made.append(path)
+    sheet = R.contact_sheet(made[0], os.path.join(out, f"{base}-preview.jpg"))
+    from .captions import to_srt
+    srt = os.path.join(out, f"{base}.srt")
+    rel = [dict(w, s=w["s"] - start, e=w["e"] - start) for w in words if start <= w["s"] < end]
+    open(srt, "w").write(to_srt(rel))
+    print("\nDone:")
+    for p in made + [sheet, srt]:
+        print("  " + p)
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    cmds = {"make", "init", "transcribe"}
+    if not argv or (argv[0] not in cmds and argv[0] not in ("-h", "--help", "--version")):
+        argv = ["make"] + argv
+    ap = argparse.ArgumentParser(prog="segue", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--version", action="version", version=f"segue {__version__}")
+    sub = ap.add_subparsers(dest="cmd")
+
+    def common(p):
+        p.add_argument("--out", help="output folder (default: segue-out next to the video)")
+        p.add_argument("--backend", default="auto", choices=["auto", "parakeet", "whisper"])
+        p.add_argument("--lang", help="language code, e.g. fr. Non-English uses whisper")
+        p.add_argument("--words", help="use this transcript (.words.json) instead of transcribing")
+        p.add_argument("--fix", action="append", metavar="HEARD=RIGHT",
+                       help="correct a word everywhere, e.g. --fix voter=rota (repeatable)")
+
+    m = sub.add_parser("make", help="make a video")
+    m.add_argument("video", nargs="?")
+    common(m)
+    m.add_argument("--theme", help=f"brand theme file (default ./{THEME_FILE})")
+    m.add_argument("--title")
+    m.add_argument("--name", help="speaker's name")
+    m.add_argument("--role", help="speaker's role")
+    m.add_argument("--formats", default="4x5", help="any of 4x5,9x16,1x1,16x9, comma separated")
+    m.add_argument("--style", choices=["clean", "highlight", "box"], help="subtitle style")
+    m.add_argument("--zoom", choices=["punch", "smooth", "off"], help="auto-zoom mode")
+    m.add_argument("--start", type=float, help="start time in seconds (default: just before the first word)")
+    m.add_argument("--end", type=float, help="end time in seconds (default: just after the last word)")
+    m.add_argument("--focus", help="frame this point instead of tracking faces: x,y as fractions, e.g. 0.6,0.4")
+    m.add_argument("--slug", help="base name for output files")
+    m.add_argument("--retranscribe", action="store_true", help="ignore a saved transcript")
+    m.add_argument("-y", "--yes", action="store_true", help="never ask questions (for scripts and Claude)")
+    m.set_defaults(fn=cmd_make)
+    i = sub.add_parser("init", help="set up your brand theme")
+    i.add_argument("--theme")
+    i.set_defaults(fn=cmd_init)
+    t = sub.add_parser("transcribe", help="transcribe only")
+    t.add_argument("video")
+    common(t)
+    t.set_defaults(fn=cmd_transcribe)
+    args = ap.parse_args(argv)
+    args.fn(args)
+
+
+if __name__ == "__main__":
+    main()

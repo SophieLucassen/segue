@@ -1,0 +1,172 @@
+"""Reframing and auto-zoom.
+
+1. Find the speaker: sample two frames a second and detect faces (OpenCV).
+2. Plan shots: a new shot starts at sentence ends, at least ~2 s apart and at
+   most ~7 s long. Shots alternate between wide, tight and medium framings.
+3. Each shot is centred on the speaker's face for that shot, so a landscape
+   clip becomes a well-framed 4:5 or 9:16 video, and the punch-ins land on the face.
+"""
+import subprocess
+
+import numpy as np
+
+
+def probe(video):
+    import json
+    out = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                          "stream=width,height:stream_side_data=rotation:format=duration",
+                          "-of", "json", video], capture_output=True, text=True, check=True).stdout
+    j = json.loads(out)
+    s = j["streams"][0]
+    w, h = s["width"], s["height"]
+    rot = next((abs(int(d.get("rotation", 0))) for d in s.get("side_data_list", [])), 0)
+    if rot in (90, 270):
+        w, h = h, w
+    return w, h, float(j["format"]["duration"])
+
+
+YUNET_URL = ("https://github.com/opencv/opencv_zoo/raw/main/models/face_detection_yunet/"
+             "face_detection_yunet_2023mar.onnx")
+YUNET_SHA256 = "8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4"
+
+
+def _detector(w, h):
+    """YuNet (accurate, small, MIT) when it can be fetched; OpenCV's Haar cascade otherwise."""
+    import os
+    import urllib.request
+
+    import cv2
+    path = os.path.join(os.path.expanduser("~"), ".cache", "segue", "face_detection_yunet.onnx")
+    if hasattr(cv2, "FaceDetectorYN"):
+        try:
+            from .transcribe import sha256_file
+            if not os.path.exists(path) or sha256_file(path) != YUNET_SHA256:
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                urllib.request.urlretrieve(YUNET_URL, path)  # noqa: S310  # nosec B310: fixed https URL, checked below
+            if sha256_file(path) == YUNET_SHA256:
+                yn = cv2.FaceDetectorYN.create(path, "", (w, h), 0.7)
+
+                def yunet(f):
+                    faces = yn.detect(f)[1]
+                    return [] if faces is None else [tuple(r[:4]) for r in faces]
+                return yunet
+        except Exception:  # noqa: BLE001  offline or blocked: fall back
+            pass
+    if hasattr(cv2, "CascadeClassifier"):
+        casc = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
+        mn = max(24, h // 14)
+
+        def haar(f):
+            g = cv2.equalizeHist(cv2.cvtColor(f, cv2.COLOR_BGR2GRAY))
+            return [tuple(r) for r in casc.detectMultiScale(g, 1.1, 6, minSize=(mn, mn))]
+        return haar
+    return None
+
+
+def _sharpness(img, r):
+    import cv2
+    x, y, w, h = (max(0, int(v)) for v in r)
+    roi = img[y:y + h, x:x + w]
+    if roi.size == 0:
+        return 0.0
+    return float(cv2.Laplacian(cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY), cv2.CV_64F).var())
+
+
+def find_faces(video, start, dur, fps=2.0, width=480):
+    """Returns [(t, cx, cy, size)] in source-relative fractions, t from `start`."""
+    sw, sh, _ = probe(video)
+    h = round(sh * width / sw / 2) * 2
+    detect = _detector(width, h)
+    if detect is None:
+        return []
+    raw = subprocess.run(["ffmpeg", "-v", "error", "-ss", f"{start:.3f}", "-t", f"{dur:.3f}", "-i", video,
+                          "-vf", f"fps={fps},scale={width}:{h}", "-pix_fmt", "bgr24", "-f", "rawvideo", "-"],
+                         capture_output=True, check=True).stdout
+    frames = np.frombuffer(raw, np.uint8).reshape(-1, h, width, 3)
+    out = []
+    for i, f in enumerate(frames):
+        f = np.ascontiguousarray(f)
+        found = detect(f)
+        if found:
+            # Prefer big, sharp faces: skips blurry reflections and posters in the background.
+            x, y, fw, fh = max(found, key=lambda r: r[2] * r[3] * _sharpness(f, r))
+            out.append((i / fps, (x + fw / 2) / width, (y + fh / 2) / h, fh / h))
+    return out
+
+
+def scene_cuts(video, start, dur, threshold=0.35):
+    """Times (from `start`) where the footage itself cuts to a different shot."""
+    import re
+    log = subprocess.run(["ffmpeg", "-hide_banner", "-ss", f"{start:.3f}", "-t", f"{dur:.3f}", "-i", video,
+                          "-vf", f"scale=320:-2,select='gt(scene,{threshold})',showinfo", "-an", "-f", "null", "-"],
+                         capture_output=True, text=True).stderr
+    return [float(t) for t in re.findall(r"pts_time:([\d.]+)", log)]
+
+
+def plan_shots(dur, sentence_ends, mode="punch", strength=1.2, hold_first=3.0,
+               min_len=2.2, max_len=7.0, hard_cuts=()):
+    """[(t0, t1, zoom)] covering 0..dur. `hard_cuts` (cuts already in the footage) always start a shot."""
+    hard = sorted(t for t in hard_cuts if 0.3 < t < dur - 0.3)
+    if mode == "off":
+        b = [0.0] + hard + [dur]
+        return [(a, c, 1.0) for a, c in zip(b, b[1:])]
+    cuts, last = [], 0.0
+    for t in sorted(sentence_ends) + [dur]:
+        while hard and hard[0] <= t:
+            cuts.append(hard[0])
+            last = hard.pop(0)
+        while t - last > max_len + 0.01:
+            last += max_len * 0.62
+            cuts.append(last)
+        if t - last >= min_len and dur - t >= min_len * 0.6 and t >= hold_first:
+            cuts.append(t)
+            last = t
+    cuts += hard
+    bounds = [0.0] + sorted(c for c in cuts if 0 < c < dur) + [dur]
+    s = strength
+    cycle = [1.0, s, 1.0 + (s - 1) * 0.45, s * 1.04]
+    return [(a, b, cycle[i % len(cycle)]) for i, (a, b) in enumerate(zip(bounds, bounds[1:]))]
+
+
+def shot_centres(shots, faces, focus=None):
+    """Median face position per shot; falls back to the whole clip, then to `focus`."""
+    default = focus or (0.5, 0.38)
+    if faces:
+        arr = np.array([(cx, cy) for _, cx, cy, _ in faces])
+        default = tuple(np.median(arr, axis=0)) if not focus else focus
+    out = []
+    for a, b, _ in shots:
+        inside = [(cx, cy) for t, cx, cy, _ in faces if a - 0.25 <= t <= b + 0.25]
+        out.append(tuple(np.median(np.array(inside), axis=0)) if len(inside) >= 2 and not focus else default)
+    return out
+
+
+class Framer:
+    """Gives the crop window (x, y, w, h) in source pixels for any time t."""
+
+    def __init__(self, sw, sh, W, H, shots, centres, mode="punch", ease=0.45, drift=0.03):
+        self.sw, self.sh, self.mode, self.ease, self.drift = sw, sh, mode, ease, drift
+        a = W / H
+        self.bw, self.bh = (sh * a, sh) if sw / sh > a else (sw, sw / a)
+        self.shots, self.centres = shots, centres
+
+    def _state(self, i, t):
+        a, b, z = self.shots[i]
+        p = (t - a) / max(0.01, b - a)
+        cx, cy = self.centres[i]
+        return z * (1 + self.drift * min(1, max(0, p))), cx, cy
+
+    def window(self, t):
+        i = next((k for k, (a, b, _) in enumerate(self.shots) if t < b), len(self.shots) - 1)
+        z, cx, cy = self._state(i, t)
+        if self.mode == "smooth" and i > 0 and t - self.shots[i][0] < self.ease:
+            k = (t - self.shots[i][0]) / self.ease
+            k = k * k * (3 - 2 * k)
+            z0, x0, y0 = self._state(i - 1, self.shots[i][0])
+            z, cx, cy = z0 + (z - z0) * k, x0 + (cx - x0) * k, y0 + (cy - y0) * k
+        w, h = self.bw / z, self.bh / z
+        x = cx * self.sw - w / 2
+        y = cy * self.sh - h * 0.40   # face sits a little above the middle
+        x = min(max(0, x), self.sw - w)
+        y = min(max(0, y), self.sh - h)
+        return x, y, w, h

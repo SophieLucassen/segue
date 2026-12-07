@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+*.egg-info/
+.venv/
+build/
+dist/
+segue-out/
+segue-theme.json
+*.words.json
+*.words.txt
+.DS_Store
