@@ -13,7 +13,8 @@ Runs on your own laptop. No uploads, no subscription, no watermark.
 [![MIT licence](https://img.shields.io/badge/licence-MIT-F6D764)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776AB)](https://www.python.org/)
 [![Claude Code skill](https://img.shields.io/badge/Claude%20Code-skill%20included-D97757)](#use-it-with-claude-code)
-[![PRs welcome](https://img.shields.io/badge/PRs-welcome-3DDC84)](CONTRIBUTING.md)
+[![PRs welcome](https://img.shields.io/badge/PRs-welcome-brightgreen)](CONTRIBUTING.md)
+[![Follow Sophie on LinkedIn](https://img.shields.io/badge/LinkedIn-Sophie%20Lucassen-0A66C2?logo=linkedin&logoColor=white)](https://www.linkedin.com/in/sophie-lucassen/)
 
 [Quick start](#quick-start) · [What you get](#what-you-get) · [Claude Code skill](#use-it-with-claude-code) · [Theme file](#your-theme-file) · [FAQ](#faq)
 
@@ -236,9 +237,12 @@ If Segue saved you an afternoon, a ⭐ really helps other people find it.
 
 ## Who made this
 
-Segue is made by [Segment](https://segment.gg), a Guernsey-based marketing studio for the tech
-industry. We built it to edit event speaker videos, then opened it up. If you need help with
-programme comms, content or a website, [say hello](https://segment.gg/contact).
+Segue is made by [Sophie Lucassen](https://www.linkedin.com/in/sophie-lucassen/) at
+[Segment](https://segment.gg), a Guernsey-based marketing studio for the tech industry. We built
+it to edit event speaker videos, then opened it up.
+
+Say hi or share what you made with it [on LinkedIn](https://www.linkedin.com/in/sophie-lucassen/).
+If you need help with programme comms, content or a website, visit [segment.gg](https://segment.gg).
 
 ## Licence
 
